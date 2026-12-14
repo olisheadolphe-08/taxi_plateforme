@@ -1,0 +1,104 @@
+# Managed by HebergePro. This file is maintained by the hosting platform.
+name: HebergePro CI
+run-name: HebergePro CI ${{ inputs.request_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: HebergePro deployment job ID
+        required: true
+        type: string
+      commit_sha:
+        description: Exact source commit to build
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: hebergepro-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout selected source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+      - name: Set up Node.js
+        if: ${{ hashFiles('package.json') != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        if: ${{ hashFiles('package.json') != '' }}
+        run: |
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+      - name: Run tests
+        if: ${{ hashFiles('package.json') != '' }}
+        env:
+          CI: "true"
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+            npm test
+          else
+            echo "No npm test script is configured; automated tests skipped."
+          fi
+      - name: Build project
+        if: ${{ hashFiles('package.json') != '' }}
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
+            npm run build
+          else
+            echo "No npm build script configured."
+          fi
+      - name: Prepare deployment artifact
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import shutil
+          from pathlib import Path
+          root = Path.cwd()
+          manifest_path = root / "package.json"
+          manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+          build_script = (manifest.get("scripts") or {}).get("build")
+          source = None
+          if build_script:
+              for name in ("dist", "build", "out", "public"):
+                  candidate = root / name
+                  if candidate.is_dir() and any(candidate.iterdir()):
+                      source = candidate
+                      break
+              if source is None:
+                  raise SystemExit("Build succeeded, but no dist/, build/, out/, or public/ output was found.")
+          else:
+              if not (root / "index.html").is_file() and not (root / "index.php").is_file():
+                  raise SystemExit("No build output or root index.html/index.php was found.")
+              source = root
+          output = root / "hebergepro-artifact"
+          output.mkdir()
+          for path in source.rglob("*"):
+              if not path.is_file():
+                  continue
+              relative = path.relative_to(source)
+              if any(part in {".git", "node_modules", ".github"} for part in relative.parts):
+                  continue
+              target = output / relative
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, target)
+          if not any(output.iterdir()):
+              raise SystemExit("Deployment artifact is empty.")
+          PY
+      - name: Upload deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hebergepro-build
+          path: hebergepro-artifact/
+          if-no-files-found: error
+          retention-days: 3
