@@ -26,52 +26,104 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.commit_sha }}
+      - name: Locate Node project
+        id: project
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          root = Path.cwd()
+          preferred = ("frontend", "frontend-admin", "client", "web", "www", "ui", "app", "dashboard")
+          directories = [root]
+          directories.extend(root / name for name in preferred)
+          other_directories = sorted(
+              (path for path in root.iterdir() if path.is_dir() and not path.name.startswith(".")
+               and path.name not in {"node_modules", "backend", "mobile-app", ".git"}
+               and path.name not in preferred),
+              key=lambda path: path.name.lower(),
+          )
+          directories.extend(other_directories)
+          projects = []
+          for directory in directories:
+              manifest_path = directory / "package.json"
+              if not manifest_path.is_file():
+                  continue
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              scripts = manifest.get("scripts") or {}
+              if scripts.get("build"):
+                  projects.append(directory)
+          if not projects:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("has_node=false\n")
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                  env.write("APP_DIR=\n")
+              print("Aucun package.json avec un script build trouvé; le workflow vérifiera un site statique à la racine.")
+          else:
+              selected = projects[0]
+              relative = selected.relative_to(root).as_posix() or "."
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("has_node=true\n")
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                  env.write(f"APP_DIR={relative}\n")
+              print(f"Projet Node sélectionné : {relative}")
+              if len(projects) > 1:
+                  print("Plusieurs projets Node ont un script build; le premier selon la priorité des dossiers sera utilisé.")
+          PY
       - name: Set up Node.js
-        if: ${{ hashFiles('package.json') != '' }}
+        if: ${{ steps.project.outputs.has_node == 'true' }}
         uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Install dependencies
-        if: ${{ hashFiles('package.json') != '' }}
+        if: ${{ steps.project.outputs.has_node == 'true' }}
         run: |
+          cd "$APP_DIR"
           if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
             npm ci --no-audit --no-fund
           else
             npm install --no-audit --no-fund
           fi
       - name: Run tests
-        if: ${{ hashFiles('package.json') != '' }}
         env:
           CI: "true"
         run: |
-          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
-            npm test
+          if [ -z "$APP_DIR" ]; then
+            echo "Aucun projet Node détecté; tests npm ignorés."
           else
-            echo "No npm test script is configured; automated tests skipped."
+            cd "$APP_DIR"
+            if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+              npm test
+            else
+              echo "Aucun script npm test configuré; tests automatisés ignorés."
+            fi
           fi
       - name: Build project
-        if: ${{ hashFiles('package.json') != '' }}
         run: |
-          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
-            npm run build
+          if [ -z "$APP_DIR" ]; then
+            echo "Aucun projet Node à construire; vérification du site statique à la racine."
           else
-            echo "No npm build script configured."
+            cd "$APP_DIR"
+            npm run build
           fi
       - name: Prepare deployment artifact
         shell: bash
         run: |
           python - <<'PY'
           import json
+          import os
           import shutil
           from pathlib import Path
           root = Path.cwd()
-          manifest_path = root / "package.json"
-          manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+          project_root = root / os.environ["APP_DIR"] if os.environ.get("APP_DIR") else root
+          manifest_path = project_root / "package.json"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
           build_script = (manifest.get("scripts") or {}).get("build")
           source = None
           if build_script:
               for name in ("dist", "build", "out", "public"):
-                  candidate = root / name
+                  candidate = project_root / name
                   if candidate.is_dir() and any(candidate.iterdir()):
                       source = candidate
                       break
